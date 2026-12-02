@@ -2,16 +2,18 @@
 // (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
 // moves between four screens: title, play, paused and game over.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// ?seed=N fixes the case order and the racks. ?shot=start|play|play2|end (with &seed=N) stages
+// that scene instead of running the loop, paints it twice and sets window.__shotReady.
+import { BEST_KEY, RUNS_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
+import { createWorld } from './state.js';
+import {
+  ACTION_BACKSPACE, ACTION_CONFIRM, ACTION_PAUSE, ACTION_REVEAL, ACTION_STRIKE, createInput,
+} from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
@@ -24,27 +26,31 @@ const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
 
-function readBest() {
+function readNumber(key) {
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+    return Number.parseInt(window.localStorage.getItem(key) ?? '0', 10) || 0;
   } catch {
     return 0;
   }
 }
 
-function saveBest(value) {
+function saveNumber(key, value) {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
+    window.localStorage.setItem(key, String(value));
   } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+    // Storage can be off (private windows): the record then lasts this visit only.
   }
 }
 
 function runShot(name) {
   const scene = stageShot(name, world);
+  window.__game = {
+    state: scene.screen,
+    get score() { return world.state.run ? world.state.run.score : 0; },
+  };
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, scene.best, readNumber(RUNS_KEY));
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -55,38 +61,73 @@ function runShot(name) {
 function runGame() {
   const input = createInput(canvas);
   let screen = SCREEN_TITLE;
-  let best = readBest();
+  let best = readNumber(BEST_KEY);
+  let runs = readNumber(RUNS_KEY);
   let accumulator = 0;
   let last = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
+  // Screen readers (and anyone watching the page's text) hear the screen changes.
   function announce(message) {
     status.textContent = message;
   }
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
+  function startRun() {
+    world.startRun();
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    announce('Case 1. Read the definition, judge the suspects, spell the word.');
   }
 
-  function endGame() {
+  function endRun() {
     screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+    runs += 1;
+    saveNumber(RUNS_KEY, runs);
+    if (world.state.run.score > best) {
+      best = world.state.run.score;
+      saveNumber(BEST_KEY, best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    announce(`Case closed. Score ${world.state.run.score}. Best ${best}.`);
   }
 
-  function handleActions() {
+  function handleClicks() {
+    for (const click of input.takeClicks()) {
+      const point = renderer.toLogical(click.x, click.y);
+      const action = renderer.locateAction(world.state, screen, point.x, point.y);
+      if (!action) continue;
+      if (action.kind === 'start' && screen === SCREEN_TITLE) startRun();
+      else if (action.kind === 'lead' && screen === SCREEN_OVER) world.chooseLead(action.index);
+      else if (screen === SCREEN_PLAY) {
+        if (action.kind === 'rack') world.pickLetter(action.id);
+        else if (action.kind === 'suspect') world.judgeSuspect(action.index);
+        else if (action.kind === 'reveal') world.revealLetter();
+        else if (action.kind === 'strike') world.strikeDecoy();
+        else if (action.kind === 'submit') world.submitWord();
+        else if (action.kind === 'clear') world.takeBack();
+      }
+    }
+  }
+
+  function handleKeys() {
     const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+    const letters = input.takeLetters();
+    if (screen === SCREEN_TITLE && (actions & ACTION_CONFIRM)) startRun();
+    else if (screen === SCREEN_OVER) {
+      if (actions & ACTION_CONFIRM) startRun();
+      else if (letters === '1' || letters === '2' || letters === '3') world.chooseLead(Number(letters) - 1);
+    } else if (screen === SCREEN_PLAY) {
+      if (actions & ACTION_PAUSE) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else {
+        for (const ch of letters) {
+          if (ch >= '1' && ch <= '3') world.judgeSuspect(Number(ch) - 1);
+          else world.typeLetter(ch);
+        }
+        if (actions & ACTION_CONFIRM) world.submitWord();
+        if (actions & ACTION_BACKSPACE) world.takeBack();
+        if (actions & ACTION_REVEAL) world.revealLetter();
+        if (actions & ACTION_STRIKE) world.strikeDecoy();
+      }
+    } else if (screen === SCREEN_PAUSED && (actions & (ACTION_PAUSE | ACTION_CONFIRM))) {
       screen = SCREEN_PLAY;
       announce('Playing.');
     }
@@ -94,31 +135,29 @@ function runGame() {
 
   function step() {
     if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+      world.step(STEP, true);
       return;
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    if (screen !== SCREEN_PLAY) return;
+    const events = world.step(STEP, false);
+    if (world.state.screen === 'over') endRun();
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
+    handleClicks();
+    handleKeys();
+    while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+      step();
+      accumulator -= STEP;
     }
-    renderer.draw(world.state, screen, best);
+    if (screen !== SCREEN_TITLE && screen !== SCREEN_PLAY) accumulator = 0;
+    renderer.draw(world.state, screen, best, runs);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
+  // Leaving the tab pauses a running game rather than letting the clock run unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
@@ -126,7 +165,20 @@ function runGame() {
     }
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  // A handle for the screenshot tool's playtest: the screen name, the score, and a way to
+  // jump to the end screen so the tally is exercised too.
+  window.__game = {
+    get state() { return screen; },
+    get score() { return world.state.run ? world.state.run.score : 0; },
+    debugEnd() {
+      if (world.state.run && screen === SCREEN_PLAY) {
+        world.state.screen = 'over';
+        endRun();
+      }
+    },
+  };
+
+  announce('Meaning Hunt. Press Space or click to start the first case.');
   requestAnimationFrame(frame);
 }
 
